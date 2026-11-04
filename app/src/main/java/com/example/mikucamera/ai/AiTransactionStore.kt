@@ -23,6 +23,9 @@ data class AiGenerationConfiguration(
     val outfitStyle: AiOutfitStyle,
     val resolution: AiResolution = AiResolution.K2
 ) {
+    fun visualCombinations(): List<AiGenerationConfiguration> =
+        AiVisualStyle.entries.map { visual -> copy(visualStyle = visual) }
+
     fun allCombinations(): List<AiGenerationConfiguration> =
         AiVisualStyle.entries.flatMap { visual ->
             AiOutfitStyle.entries.map { outfit -> copy(visualStyle = visual, outfitStyle = outfit) }

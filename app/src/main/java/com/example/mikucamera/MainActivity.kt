@@ -573,6 +573,7 @@ class MainActivity : AppCompatActivity() {
         MikuUi.button(aiFailedEditButton, false)
         MikuUi.dangerButton(aiFailedAbandonButton)
         MikuUi.button(findViewById(R.id.aiGenerateAllButton), false)
+        MikuUi.button(findViewById(R.id.aiGenerateVisualPairButton), false)
         MikuUi.button(findViewById(R.id.aiGenerateButton), true)
         MikuUi.button(aiShootOriginalButton, false)
         MikuUi.button(aiImportOriginalButton, false)
@@ -603,6 +604,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startAllCombinations() {
+        startBatchCombinations(currentGenerationConfiguration().allCombinations())
+    }
+
+    private fun startVisualCombinations() {
+        startBatchCombinations(currentGenerationConfiguration().visualCombinations())
+    }
+
+    private fun startBatchCombinations(combinations: List<AiGenerationConfiguration>) {
         val session = aiSession ?: return
         val config = currentGenerationConfiguration()
         val settings = aiSettingsStore.load()
@@ -617,16 +626,19 @@ class MainActivity : AppCompatActivity() {
         val source = session.originalFile
         val refSource = session.referenceFile
         val allButton = findViewById<MaterialButton>(R.id.aiGenerateAllButton)
+        val visualPairButton = findViewById<MaterialButton>(R.id.aiGenerateVisualPairButton)
         allButton.isEnabled = false
+        visualPairButton.isEnabled = false
         aiExecutor.execute {
             val created = mutableListOf<AiTransaction>()
             try {
-                config.allCombinations().forEach { combination ->
-                        created += createAiTransactionSnapshot(source, time, location, prompt, includeTime, includeLocation,
-                            combination, referenceSource = refSource)
+                combinations.forEach { combination ->
+                    created += createAiTransactionSnapshot(source, time, location, prompt, includeTime, includeLocation,
+                        combination, referenceSource = refSource)
                 }
                 runOnUiThread {
                     allButton.isEnabled = true
+                    visualPairButton.isEnabled = true
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     created.forEach { task ->
                         aiTransactionStore.update(task.id) { it.copy(state = AiTransactionState.RUNNING, attemptCount = 1, message = "已加入生成队列") }
@@ -639,12 +651,16 @@ class MainActivity : AppCompatActivity() {
                     aiSession = null
                     enterAiCaptureStage()
                     AiOverlayService.refresh(this)
-                    toast("已创建 4 个搭配任务")
+                    toast("已创建 ${created.size} 个搭配任务")
                     showTaskList()
                 }
             } catch (error: Exception) {
                 created.forEach { aiTransactionStore.remove(it.id) }
-                runOnUiThread { allButton.isEnabled = true; toast("创建失败：${error.message}") }
+                runOnUiThread {
+                    allButton.isEnabled = true
+                    visualPairButton.isEnabled = true
+                    toast("创建失败：${error.message}")
+                }
             }
         }
     }
@@ -776,6 +792,7 @@ class MainActivity : AppCompatActivity() {
             findViewById<MaterialButton>(id).setOnClickListener { selectGenerationOptions(resolution = resolution) }
         }
         findViewById<MaterialButton>(R.id.aiGenerateAllButton).setOnClickListener { startAllCombinations() }
+        findViewById<MaterialButton>(R.id.aiGenerateVisualPairButton).setOnClickListener { startVisualCombinations() }
         aiTimeEditText.setOnClickListener { editAiMetadata(time = true) }
         aiLocationEditText.setOnClickListener { editAiMetadata(time = false) }
         findViewById<MaterialButton>(R.id.uploadButton).setOnClickListener {

@@ -27,6 +27,19 @@ class AiResolutionTest {
     }
     @Test(expected = IllegalArgumentException::class)
     fun rejectsUnreadableSource() { AiResolution.K2.dimensions(0, 0) }
+    @Test fun visualCombinationsContainsAnimeAndRealisticWithCurrentOutfit() {
+        for (outfit in AiOutfitStyle.entries) {
+            val config = AiGenerationConfiguration("profile", AiServicePreset.CUSTOM_OPENAI,
+                "https://example.test/v1", "/images/edits", "gpt-image-2", AiVisualStyle.REALISTIC,
+                outfit, AiResolution.K2)
+            val combinations = config.visualCombinations()
+            assertEquals(listOf(AiVisualStyle.ANIME, AiVisualStyle.REALISTIC), combinations.map { it.visualStyle })
+            combinations.forEach {
+                assertEquals(outfit, it.outfitStyle)
+                assertEquals(config, it.copy(visualStyle = config.visualStyle))
+            }
+        }
+    }
     @Test fun batchContainsFourUniqueStylesWithSameServiceAndResolution() {
         val config = AiGenerationConfiguration("profile", AiServicePreset.CUSTOM_OPENAI,
             "https://example.test/v1", "/images/edits", "gpt-image-2", AiVisualStyle.REALISTIC,

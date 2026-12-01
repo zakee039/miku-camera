@@ -1937,7 +1937,7 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 })
                 infoCol.addView(TextView(this).apply {
-                    text = "${profile.preset.displayName} · ${profile.model}"
+                    text = "${profile.preset.displayName} · ${profile.model} · 并发 ${profile.maxConcurrency}"
                     textSize = 12f
                     setTextColor(MikuUi.muted)
                     setPadding(0, dp(2), 0, 0)
@@ -2041,14 +2041,15 @@ class MainActivity : AppCompatActivity() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
+        fun makeLabel(text: String): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(MikuUi.muted)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(4))
+        }
         fun label(text: String) {
-            container.addView(TextView(this).apply {
-                this.text = text
-                textSize = 13f
-                setTextColor(MikuUi.muted)
-                setTypeface(null, android.graphics.Typeface.BOLD)
-                setPadding(0, dp(10), 0, dp(4))
-            })
+            container.addView(makeLabel(text))
         }
         fun input(value: String, hint: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText = EditText(this).apply {
             setText(value)
@@ -2069,7 +2070,22 @@ class MainActivity : AppCompatActivity() {
         val baseUrlInput = input(selected.baseUrl, "https://...", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         val endpointInput = input(selected.endpoint, "/images/edits")
         val keyInput = input(selected.apiKey, "sk-...", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
-        val modelInput = input(selected.model, "模型名称")
+        val modelInput = input(selected.model, "模型名称").apply {
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val concurrencyOptions = (AiApiProfile.MIN_CONCURRENCY..AiApiProfile.MAX_CONCURRENCY).toList()
+        val concurrencySpinner = Spinner(this).apply {
+            background = MikuUi.bordered(this@MainActivity, MikuUi.surface, MikuUi.border, 12)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        concurrencySpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            concurrencyOptions.map { it.toString() }
+        )
+        concurrencySpinner.setSelection(
+            concurrencyOptions.indexOf(AiApiProfile.normalizeConcurrency(selected.maxConcurrency)).coerceAtLeast(0)
+        )
         val modelHint = TextView(this).apply {
             textSize = 12f
             setTextColor(MikuUi.muted)
@@ -2112,7 +2128,24 @@ class MainActivity : AppCompatActivity() {
         label("配置名称"); container.addView(nameInput)
         label("服务类型 / 预设"); container.addView(presetSpinner, LinearLayout.LayoutParams(-1, dp(44)))
         label("API Key"); container.addView(keyInput)
-        label("模型"); container.addView(modelInput); container.addView(modelHint)
+        val modelConcurrencyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        val modelCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(makeLabel("模型"))
+            addView(modelInput, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        val concurrencyCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(makeLabel("并发数"))
+            addView(concurrencySpinner, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        modelConcurrencyRow.addView(modelCol, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(10) })
+        modelConcurrencyRow.addView(concurrencyCol, LinearLayout.LayoutParams(0, -2, 1f))
+        container.addView(modelConcurrencyRow, LinearLayout.LayoutParams(-1, -2))
+        container.addView(modelHint)
         label("Base URL"); container.addView(baseUrlInput)
         label("接口路径"); container.addView(endpointInput); container.addView(hint)
 
@@ -2151,7 +2184,8 @@ class MainActivity : AppCompatActivity() {
                     baseUrl = baseUrlInput.text.toString(),
                     endpoint = endpointInput.text.toString(),
                     apiKey = keyInput.text.toString(),
-                    model = modelInput.text.toString()
+                    model = modelInput.text.toString(),
+                    maxConcurrency = concurrencyOptions[concurrencySpinner.selectedItemPosition]
                 )
                 val current = aiSettingsStore.load()
                 val profiles = if (existing == null) current.profiles + updated else current.profiles.map { if (it.id == updated.id) updated else it }

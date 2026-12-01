@@ -17,19 +17,20 @@ import java.io.EOFException
 import java.net.ProtocolException
 import java.net.SocketException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/** Adaptive runner: grows from one lane to three after success, and backs off on rate limits. */
+/** Runs AI tasks concurrently up to each profile's configured limit (1–5), backing off on rate limits. */
 class AiGenerationService : Service() {
-    private val workExecutor = ThreadPoolExecutor(1, MAX_PARALLEL, 30, TimeUnit.SECONDS, LinkedBlockingQueue())
+    private val workExecutor = Executors.newCachedThreadPool()
+    private val dispatcher = AiConcurrencyDispatcher(workExecutor)
     private val retryScheduler = ScheduledThreadPoolExecutor(1)
     private val clients = ConcurrentHashMap<String, AiImageClient>()
-    private val activeWork = AtomicInteger(0)
+    private val idleLock = Any()
+    private var latestStartId = 0
     private val pendingRetries = AtomicInteger(0)
     private val rateLimitUntil = ConcurrentHashMap<String, AtomicLong>()
     private val abortRetries = ConcurrentHashMap<String, AtomicInteger>()
@@ -42,7 +43,10 @@ class AiGenerationService : Service() {
         if (intent.action == ACTION_CANCEL) {
             abortRetries.remove(taskId)
             clients[taskId]?.cancel()
+            val removedQueued = dispatcher.cancelQueued(taskId)
             AiTransactionStore(this).update(taskId) { it.copy(state = AiTransactionState.FAILED, message = "已取消生成") }
+            AiOverlayService.refresh(this)
+            if (removedQueued > 0) stopIfIdle()
             return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, notification("Miku 正在后台创作"))
@@ -91,34 +95,46 @@ class AiGenerationService : Service() {
         }
     }
 
-    private fun submit(taskId: String, startId: Int) {
+    private fun submit(taskId: String, startId: Int?) {
         acquireLocks()
-        activeWork.incrementAndGet()
-        workExecutor.execute { generate(taskId, startId) }
+        val profileId = AiTransactionStore(this).get(taskId)?.configuration?.profileId
+            ?: AiSettingsStore(this).activeProfileId()
+        synchronized(idleLock) {
+            if (startId != null && startId > latestStartId) {
+                latestStartId = startId
+            }
+            dispatcher.submit(
+                key = profileId,
+                taskId = taskId,
+                limitProvider = { AiSettingsStore(this).loadMaxConcurrency(profileId) },
+                action = { generate(taskId) },
+                onAfterRelease = { stopIfIdle() }
+            )
+        }
     }
 
-    private fun generate(taskId: String, startId: Int) {
+    private fun generate(taskId: String) {
         val store = AiTransactionStore(this)
-        val task = store.get(taskId) ?: return finishWork(startId)
-        if (task.state != AiTransactionState.RUNNING) return finishWork(startId)
+        val task = store.get(taskId) ?: return
+        if (task.state != AiTransactionState.RUNNING) return
         val settings = AiSettingsStore(this).load()
         val configuration = task.configuration ?: AiGenerationConfiguration.from(settings)
         val cooldownKey = "${configuration.profileId}|${configuration.model}"
         val waitMillis = (rateLimitUntil[cooldownKey]?.get() ?: 0L) - System.currentTimeMillis()
         if (waitMillis > 0) {
-            scheduleRetry(taskId, startId, store, waitMillis, "服务额度冷却中，${formatRetryDelay((waitMillis + 999L) / 1_000L)}后自动重试")
-            return finishWork(startId)
+            scheduleRetry(taskId, store, waitMillis, "服务额度冷却中，${formatRetryDelay((waitMillis + 999L) / 1_000L)}后自动重试")
+            return
         }
         // Credentials are resolved from the original profile when it still exists.
         // They are not persisted in a task, avoiding a plaintext API-key copy.
         val credentialProfile = settings.profiles.firstOrNull { it.id == configuration.profileId }
         if (credentialProfile == null) {
             store.update(taskId) { it.copy(state = AiTransactionState.FAILED, message = "事务使用的 API 配置已被删除") }
-            return finishWork(startId)
+            return
         }
         if (credentialProfile.apiKey.isBlank() || !configuration.preset.supportsCurrentProtocol) {
             store.update(taskId) { it.copy(state = AiTransactionState.FAILED, message = "AI 配置不可用") }
-            return finishWork(startId)
+            return
         }
         val destination = store.newFile("miku_ai_result_", ".jpg")
         try {
@@ -147,7 +163,6 @@ class AiGenerationService : Service() {
                 resolution = configuration.resolution,
                 referenceImage = refFile
             )
-            increaseConcurrency()
             rateLimitUntil.remove(cooldownKey)
             abortRetries.remove(taskId)
             val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -156,13 +171,13 @@ class AiGenerationService : Service() {
         } catch (error: Throwable) {
             destination.delete()
             if (isRateLimited(error)) {
-                backOffAndRetry(taskId, startId, store, cooldownKey, error)
+                backOffAndRetry(taskId, store, cooldownKey, error)
                 return
             }
             if (isConnectionAborted(error)) {
                 val count = abortRetries.computeIfAbsent(taskId) { AtomicInteger(0) }.incrementAndGet()
                 if (count <= MAX_ABORT_RETRIES && store.get(taskId)?.state == AiTransactionState.RUNNING) {
-                    scheduleRetry(taskId, startId, store, ABORT_RETRY_DELAY_MILLIS, "网络中断，正在自动重连重试（$count/$MAX_ABORT_RETRIES）")
+                    scheduleRetry(taskId, store, ABORT_RETRY_DELAY_MILLIS, "网络中断，正在自动重连重试（$count/$MAX_ABORT_RETRIES）")
                     return
                 }
             }
@@ -171,12 +186,10 @@ class AiGenerationService : Service() {
         } finally {
             clients.remove(taskId)
             AiOverlayService.refresh(this)
-            finishWork(startId)
         }
     }
 
-    private fun backOffAndRetry(taskId: String, startId: Int, store: AiTransactionStore, cooldownKey: String, error: Throwable) {
-        workExecutor.corePoolSize = 1
+    private fun backOffAndRetry(taskId: String, store: AiTransactionStore, cooldownKey: String, error: Throwable) {
         val retrySeconds = (error as? AiImageException)?.retryAfterSeconds?.coerceAtLeast(1L) ?: RETRY_DELAY_SECONDS
         val waitMillis = retrySeconds * 1_000L
         rateLimitUntil.computeIfAbsent(cooldownKey) { AtomicLong(0L) }.set(System.currentTimeMillis() + waitMillis)
@@ -185,26 +198,23 @@ class AiGenerationService : Service() {
         } else {
             "服务额度冷却中，${formatRetryDelay(retrySeconds)}后自动重试"
         }
-        scheduleRetry(taskId, startId, store, waitMillis, message)
+        scheduleRetry(taskId, store, waitMillis, message)
     }
 
-    private fun scheduleRetry(taskId: String, startId: Int, store: AiTransactionStore, delayMillis: Long, message: String) {
+    private fun scheduleRetry(taskId: String, store: AiTransactionStore, delayMillis: Long, message: String) {
         store.update(taskId) { it.copy(message = message) }
         AiOverlayService.refresh(this)
         pendingRetries.incrementAndGet()
         retryScheduler.schedule({
-            pendingRetries.decrementAndGet()
-            if (store.get(taskId)?.state == AiTransactionState.RUNNING) submit(taskId, startId)
-            else stopIfIdle(startId)
+            try {
+                if (store.get(taskId)?.state == AiTransactionState.RUNNING) {
+                    submit(taskId, startId = null)
+                }
+            } finally {
+                pendingRetries.decrementAndGet()
+                stopIfIdle()
+            }
         }, delayMillis, TimeUnit.MILLISECONDS)
-    }
-
-    private fun increaseConcurrency() {
-        val next = (workExecutor.corePoolSize + 1).coerceAtMost(MAX_PARALLEL)
-        if (next > workExecutor.corePoolSize) {
-            workExecutor.corePoolSize = next
-            workExecutor.prestartAllCoreThreads()
-        }
     }
 
     private fun isRateLimited(error: Throwable): Boolean =
@@ -235,16 +245,11 @@ class AiGenerationService : Service() {
         }
     }
 
-    private fun finishWork(startId: Int) {
-        activeWork.decrementAndGet()
-        stopIfIdle(startId)
-    }
-
-    private fun stopIfIdle(startId: Int) {
-        if (activeWork.get() <= 0 && pendingRetries.get() <= 0 && workExecutor.queue.isEmpty()) {
+    private fun stopIfIdle() = synchronized(idleLock) {
+        if (dispatcher.isIdle() && pendingRetries.get() <= 0) {
             releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
+            stopSelf(latestStartId)
         }
     }
 
@@ -266,7 +271,7 @@ class AiGenerationService : Service() {
     companion object {
         private const val CHANNEL_ID = "miku_ai_generation"; private const val NOTIFICATION_ID = 301
         private const val EXTRA_TASK_ID = "task_id"; private const val ACTION_CANCEL = "cancel"
-        private const val MAX_PARALLEL = 3; private const val RETRY_DELAY_SECONDS = 15L
+        private const val RETRY_DELAY_SECONDS = 15L
         private const val MAX_ABORT_RETRIES = 2; private const val ABORT_RETRY_DELAY_MILLIS = 2_000L
         fun start(context: Context, taskId: String) {
             ContextCompat.startForegroundService(context, Intent(context, AiGenerationService::class.java).putExtra(EXTRA_TASK_ID, taskId))

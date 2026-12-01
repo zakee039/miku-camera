@@ -51,8 +51,17 @@ data class AiApiProfile(
     val baseUrl: String,
     val endpoint: String,
     val apiKey: String,
-    val model: String
-)
+    val model: String,
+    val maxConcurrency: Int = DEFAULT_CONCURRENCY
+) {
+    companion object {
+        const val MIN_CONCURRENCY = 1
+        const val MAX_CONCURRENCY = 5
+        const val DEFAULT_CONCURRENCY = 3
+
+        fun normalizeConcurrency(value: Int): Int = value.coerceIn(MIN_CONCURRENCY, MAX_CONCURRENCY)
+    }
+}
 
 data class AiSettings(
     val profiles: List<AiApiProfile>,
@@ -135,6 +144,22 @@ class AiSettingsStore(context: Context) {
         saveImageSettings(visualStyle, outfitStyle, defaultPrompt, current.includeTimeWatermark, current.includeLocationWatermark)
     }
 
+    fun activeProfileId(): String =
+        prefs.getString(KEY_ACTIVE_PROFILE, null)?.takeIf { it.isNotBlank() } ?: "default"
+
+    fun loadMaxConcurrency(profileId: String): Int = runCatching {
+        val array = JSONArray(prefs.getString(KEY_PROFILES, "[]"))
+        for (index in 0 until array.length()) {
+            val item = array.getJSONObject(index)
+            if (item.optString("id") == profileId) {
+                return@runCatching AiApiProfile.normalizeConcurrency(
+                    item.optInt("maxConcurrency", AiApiProfile.DEFAULT_CONCURRENCY)
+                )
+            }
+        }
+        AiApiProfile.DEFAULT_CONCURRENCY
+    }.getOrDefault(AiApiProfile.DEFAULT_CONCURRENCY)
+
     fun saveProfiles(profiles: List<AiApiProfile>, activeProfileId: String) {
         require(profiles.isNotEmpty()) { "至少保留一组 API 配置" }
         val array = JSONArray()
@@ -144,6 +169,7 @@ class AiSettingsStore(context: Context) {
             val baseUrl = AiImageClient.normalizeBaseUrl(profile.baseUrl)
             array.put(JSONObject().put("id", profile.id).put("name", profile.name.trim()).put("preset", profile.preset.name)
                 .put("baseUrl", baseUrl).put("endpoint", profile.endpoint.trim()).put("model", profile.model.trim())
+                .put("maxConcurrency", AiApiProfile.normalizeConcurrency(profile.maxConcurrency))
                 .put("apiKey", encrypt(profile.apiKey.trim())))
         }
         prefs.edit().putString(KEY_PROFILES, array.toString()).putString(KEY_ACTIVE_PROFILE, activeProfileId).commit()
@@ -155,9 +181,16 @@ class AiSettingsStore(context: Context) {
     private fun loadProfiles(): List<AiApiProfile> = runCatching {
         val array = JSONArray(prefs.getString(KEY_PROFILES, "[]"))
         List(array.length()) { index -> array.getJSONObject(index).let { item ->
-            AiApiProfile(item.optString("id").ifBlank { UUID.randomUUID().toString() }, item.optString("name"),
-                AiServicePreset.fromStored(item.optString("preset")), item.optString("baseUrl"), item.optString("endpoint"),
-                decrypt(item.optString("apiKey")).orEmpty(), item.optString("model"))
+            AiApiProfile(
+                item.optString("id").ifBlank { UUID.randomUUID().toString() },
+                item.optString("name"),
+                AiServicePreset.fromStored(item.optString("preset")),
+                item.optString("baseUrl"),
+                item.optString("endpoint"),
+                decrypt(item.optString("apiKey")).orEmpty(),
+                item.optString("model"),
+                AiApiProfile.normalizeConcurrency(item.optInt("maxConcurrency", AiApiProfile.DEFAULT_CONCURRENCY))
+            )
         }}
     }.getOrDefault(emptyList())
 

@@ -68,6 +68,7 @@ import com.example.mikucamera.ai.AiImageClient
 import com.example.mikucamera.ai.AiImageException
 import com.example.mikucamera.ai.AiGenerationService
 import com.example.mikucamera.ai.AiGenerationConfiguration
+import com.example.mikucamera.ai.AiModelFetcher
 import com.example.mikucamera.ai.AiSessionStore
 import com.example.mikucamera.ai.AiTransaction
 import com.example.mikucamera.ai.AiTransactionState
@@ -2071,8 +2072,201 @@ class MainActivity : AppCompatActivity() {
         val endpointInput = input(selected.endpoint, "/images/edits")
         val keyInput = input(selected.apiKey, "sk-...", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
         val modelInput = input(selected.model, "模型名称").apply {
+            background = null
+            setPadding(dp(12), 0, dp(4), 0)
             gravity = Gravity.CENTER_VERTICAL
         }
+        val modelDropdownButton = TextView(this).apply {
+            text = "▾"
+            textSize = 15f
+            setTextColor(MikuUi.muted)
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            contentDescription = "获取可用模型"
+        }
+        val modelBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = MikuUi.bordered(this@MainActivity, MikuUi.surface, MikuUi.border, 12)
+            addView(modelInput, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(modelDropdownButton, LinearLayout.LayoutParams(dp(36), -1))
+        }
+        val popupListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val popupScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(popupListContainer, android.view.ViewGroup.LayoutParams(-1, -2))
+        }
+        val popupCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = MikuUi.bordered(this@MainActivity, MikuUi.surface, MikuUi.border, 12)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            addView(popupScroll, LinearLayout.LayoutParams(-1, -2))
+        }
+        val modelPopup = android.widget.PopupWindow(
+            popupCard,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            false
+        ).apply {
+            isOutsideTouchable = true
+            inputMethodMode = android.widget.PopupWindow.INPUT_METHOD_NEEDED
+            elevation = dp(8).toFloat()
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setOnDismissListener { modelDropdownButton.text = "▾" }
+        }
+        fun dismissModelPopup() {
+            if (modelPopup.isShowing) {
+                runCatching { modelPopup.dismiss() }
+            }
+        }
+        fun showModelPopupRows(rows: List<Pair<String, (() -> Unit)?>>) {
+            if (isFinishing || isDestroyed || !dialog.isShowing || modelBox.windowToken == null) return
+            popupListContainer.removeAllViews()
+            rows.forEach { (labelText, onClick) ->
+                val row = TextView(this).apply {
+                    text = labelText
+                    textSize = 13f
+                    setSingleLine(true)
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(dp(10), 0, dp(10), 0)
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (onClick != null) {
+                        setTextColor(MikuUi.ink)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { onClick() }
+                    } else {
+                        setTextColor(MikuUi.muted)
+                    }
+                }
+                popupListContainer.addView(row, LinearLayout.LayoutParams(-1, dp(38)))
+            }
+            val popupWidth = modelBox.width.coerceAtLeast(dp(180))
+            if (modelPopup.isShowing) {
+                modelPopup.update(modelBox, 0, dp(4), popupWidth, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+            } else {
+                modelPopup.width = popupWidth
+                modelPopup.height = android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                modelPopup.showAsDropDown(modelBox, 0, dp(4))
+            }
+            modelDropdownButton.text = "▴"
+        }
+
+        var cachedModelsKey: String? = null
+        var cachedModels: List<String>? = null
+        var inFlightFetchKey: String? = null
+        var inFlightExplicit = false
+        var silentAttemptedKey: String? = null
+        var fetchGeneration = 0L
+        var suppressModelFilter = false
+        val activeModelConn = java.util.concurrent.atomic.AtomicReference<java.net.HttpURLConnection?>(null)
+
+        fun currentCredentialKey(): String =
+            "${presets[presetSpinner.selectedItemPosition].name}|${baseUrlInput.text.toString().trim()}|${keyInput.text.toString().trim()}"
+
+        fun hasValidKeyAndUrl(): Boolean {
+            val apiKey = keyInput.text.toString().trim()
+            val baseUrl = baseUrlInput.text.toString().trim()
+            return apiKey.isNotBlank() &&
+                baseUrl.isNotBlank() &&
+                runCatching { AiImageClient.normalizeBaseUrl(baseUrl) }.isSuccess
+        }
+
+        fun invalidateModelCache() {
+            fetchGeneration++
+            activeModelConn.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+            cachedModelsKey = null
+            cachedModels = null
+            inFlightFetchKey = null
+            inFlightExplicit = false
+            silentAttemptedKey = null
+            dismissModelPopup()
+        }
+
+        fun selectModelFromDropdown(name: String) {
+            suppressModelFilter = true
+            modelInput.setText(name)
+            modelInput.setSelection(name.length)
+            suppressModelFilter = false
+            dismissModelPopup()
+        }
+
+        fun showModelsInPopup(models: List<String>, query: String, explicit: Boolean) {
+            if (models.isEmpty()) {
+                if (explicit) {
+                    showModelPopupRows(listOf("未获取到可用模型" to null))
+                } else {
+                    dismissModelPopup()
+                }
+                return
+            }
+            val visible = AiModelFetcher.filterModels(models, query)
+            if (visible.isEmpty()) {
+                dismissModelPopup()
+                return
+            }
+            showModelPopupRows(visible.map { model -> model to { selectModelFromDropdown(model) } })
+        }
+
+        fun startModelFetch(explicit: Boolean) {
+            if (!hasValidKeyAndUrl()) {
+                if (explicit) {
+                    showModelPopupRows(listOf("先填好key和url" to null))
+                }
+                return
+            }
+            val credKey = currentCredentialKey()
+            val preset = presets[presetSpinner.selectedItemPosition]
+            val baseUrl = baseUrlInput.text.toString().trim()
+            val apiKey = keyInput.text.toString().trim()
+            if (inFlightFetchKey == credKey) {
+                if (explicit) {
+                    inFlightExplicit = true
+                    showModelPopupRows(listOf("正在获取模型中" to null))
+                }
+                return
+            }
+            val token = ++fetchGeneration
+            activeModelConn.getAndSet(null)?.let { conn -> runCatching { conn.disconnect() } }
+            inFlightFetchKey = credKey
+            inFlightExplicit = explicit
+            if (explicit) {
+                showModelPopupRows(listOf("正在获取模型中" to null))
+            }
+            Thread {
+                val result = AiModelFetcher.fetchModels(baseUrl, apiKey, preset, activeModelConn)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !dialog.isShowing || token != fetchGeneration) return@runOnUiThread
+                    val wasExplicit = inFlightExplicit
+                    inFlightFetchKey = null
+                    inFlightExplicit = false
+                    when (result) {
+                        is AiModelFetcher.ModelFetchResult.Success -> {
+                            cachedModelsKey = credKey
+                            cachedModels = result.models
+                            if (wasExplicit) {
+                                showModelsInPopup(result.models, query = "", explicit = true)
+                            } else if (modelInput.hasFocus() && result.models.isNotEmpty()) {
+                                showModelsInPopup(result.models, query = modelInput.text.toString(), explicit = false)
+                            }
+                        }
+                        is AiModelFetcher.ModelFetchResult.Failure -> {
+                            if (wasExplicit) {
+                                showModelPopupRows(listOf(result.displayMessage to { startModelFetch(explicit = true) }))
+                            }
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+        }
+
         val concurrencyOptions = (AiApiProfile.MIN_CONCURRENCY..AiApiProfile.MAX_CONCURRENCY).toList()
         val concurrencySpinner = Spinner(this).apply {
             background = MikuUi.bordered(this@MainActivity, MikuUi.surface, MikuUi.border, 12)
@@ -2099,12 +2293,16 @@ class MainActivity : AppCompatActivity() {
         fun updatePresetHint(fillDefaults: Boolean) {
             val preset = presets[presetSpinner.selectedItemPosition]
             if (fillDefaults) {
+                invalidateModelCache()
                 if (nameInput.text.toString().isBlank() || presets.any { it.displayName.startsWith(nameInput.text.toString()) }) {
                     nameInput.setText(preset.displayName.substringBefore(" /"))
                 }
                 baseUrlInput.setText(preset.defaultBaseUrl)
                 endpointInput.setText(preset.defaultEndpoint)
+                suppressModelFilter = true
                 modelInput.setText(preset.defaultModel)
+                modelInput.setSelection(modelInput.text.length)
+                suppressModelFilter = false
             }
             modelHint.text = "默认模型：${preset.defaultModel}（可手动修改为其他模型）"
             hint.text = if (preset.supportsCurrentProtocol) {
@@ -2118,13 +2316,63 @@ class MainActivity : AppCompatActivity() {
                 "已保存官方预设；该服务需要专用请求协议适配，当前版本不能直接生成。"
             }
         }
+        var lastPresetPos = presets.indexOf(selected.preset).coerceAtLeast(0)
         presetSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (position != lastPresetPos) {
+                    lastPresetPos = position
+                    invalidateModelCache()
+                }
                 updatePresetHint(position != presets.indexOf(selected.preset))
             }
         }
         updatePresetHint(false)
+
+        val credentialInvalidator = object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) { invalidateModelCache() }
+        }
+        keyInput.addTextChangedListener(credentialInvalidator)
+        baseUrlInput.addTextChangedListener(credentialInvalidator)
+
+        modelDropdownButton.setOnClickListener {
+            if (modelPopup.isShowing) {
+                dismissModelPopup()
+                return@setOnClickListener
+            }
+            if (!hasValidKeyAndUrl()) {
+                showModelPopupRows(listOf("先填好key和url" to null))
+                return@setOnClickListener
+            }
+            val credKey = currentCredentialKey()
+            val cached = cachedModels
+            if (cachedModelsKey == credKey && cached != null) {
+                showModelsInPopup(cached, query = "", explicit = true)
+            } else {
+                startModelFetch(explicit = true)
+            }
+        }
+
+        modelInput.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (suppressModelFilter) return
+                val credKey = currentCredentialKey()
+                val cached = cachedModels
+                if (cachedModelsKey == credKey && cached != null) {
+                    if (modelInput.hasFocus()) {
+                        showModelsInPopup(cached, query = s?.toString().orEmpty(), explicit = false)
+                    }
+                } else if (hasValidKeyAndUrl() && inFlightFetchKey != credKey && silentAttemptedKey != credKey) {
+                    silentAttemptedKey = credKey
+                    startModelFetch(explicit = false)
+                }
+            }
+        })
+
         label("配置名称"); container.addView(nameInput)
         label("服务类型 / 预设"); container.addView(presetSpinner, LinearLayout.LayoutParams(-1, dp(44)))
         label("API Key"); container.addView(keyInput)
@@ -2135,7 +2383,7 @@ class MainActivity : AppCompatActivity() {
         val modelCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(makeLabel("模型"))
-            addView(modelInput, LinearLayout.LayoutParams(-1, dp(44)))
+            addView(modelBox, LinearLayout.LayoutParams(-1, dp(44)))
         }
         val concurrencyCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2203,6 +2451,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(page, FrameLayout.LayoutParams(-1, -2))
         dialog.setContentView(scroll)
         dialog.setOnDismissListener {
+            invalidateModelCache()
             hideKeyboard()
             hideStatusBar()
         }
